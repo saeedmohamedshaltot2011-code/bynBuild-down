@@ -1,0 +1,47 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform files
+        run: |
+          cp lib/main.dart /tmp/main.dart.bak
+          flutter create --platforms=android --org com.ytsaver --project-name yt_saver .
+          cp /tmp/main.dart.bak lib/main.dart
+          rm -rf test
+
+      - name: Apply Android settings
+        run: |
+          MANIFEST=android/app/src/main/AndroidManifest.xml
+          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>\n    <application#' $MANIFEST
+          sed -i 's#android:label="[^"]*"#android:label="YT Saver"#' $MANIFEST
+          KDIR=android/app/src/main/kotlin/com/ytsaver/yt_saver
+          mkdir -p $KDIR
+          cp android_src/MainActivity.kt $KDIR/MainActivity.kt
+
+      - run: flutter pub get
+
+      - run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yt-saver-apk
+          path: build/app/outputs/flutter-apk/app-release.apk

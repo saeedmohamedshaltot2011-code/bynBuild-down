@@ -1,0 +1,17 @@
+name: yt_saver
+description: YouTube downloader and player.
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  youtube_explode_dart: ^2.3.5
+  video_player: ^2.9.2
+  path_provider: ^2.1.4
+
+flutter:
+  uses-material-design: true

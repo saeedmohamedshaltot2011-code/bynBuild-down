@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -10,8 +11,15 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 final yt = YoutubeExplode();
 const native = MethodChannel('ytsaver/native');
 final libraryTick = ValueNotifier<int>(0);
+final tabIndex = ValueNotifier<int>(0);
+final tasks = ValueNotifier<List<Task>>([]);
+final history = ValueNotifier<List<Item>>([]);
 
-void main() => runApp(const App());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await loadHistory();
+  runApp(const App());
+}
 
 class App extends StatelessWidget {
   const App({super.key});
@@ -96,6 +104,73 @@ Future<(Video, StreamManifest)> fetch(String url) async {
   return (v, m);
 }
 
+// ---------------------------------------------------------------- history
+
+class Item {
+  final String title, label, path;
+  final int size, ts;
+  final bool app, audio;
+  Item({
+    required this.title,
+    required this.label,
+    required this.path,
+    required this.size,
+    required this.ts,
+    required this.app,
+    required this.audio,
+  });
+
+  Map<String, dynamic> toJson() => {
+        'title': title,
+        'label': label,
+        'path': path,
+        'size': size,
+        'ts': ts,
+        'app': app,
+        'audio': audio,
+      };
+
+  factory Item.fromJson(Map<String, dynamic> j) => Item(
+        title: j['title'] as String,
+        label: j['label'] as String,
+        path: j['path'] as String,
+        size: j['size'] as int,
+        ts: j['ts'] as int,
+        app: j['app'] as bool,
+        audio: j['audio'] as bool,
+      );
+}
+
+Future<File> _hFile() async =>
+    File('${(await getApplicationDocumentsDirectory()).path}/history.json');
+
+Future<void> loadHistory() async {
+  try {
+    final f = await _hFile();
+    if (!await f.exists()) return;
+    final l = jsonDecode(await f.readAsString()) as List;
+    history.value = l
+        .map((e) => Item.fromJson(e as Map<String, dynamic>))
+        .where((i) => !i.app || File(i.path).existsSync())
+        .toList();
+  } catch (_) {}
+}
+
+Future<void> saveHistory() async {
+  try {
+    final f = await _hFile();
+    await f.writeAsString(
+        jsonEncode(history.value.map((e) => e.toJson()).toList()));
+  } catch (_) {}
+}
+
+void removeHistoryPath(String path) {
+  history.value = history.value.where((i) => i.path != path).toList();
+  saveHistory();
+}
+
+// ---------------------------------------------------------------- options
+
 class Opt {
   final String label;
   final int size;
@@ -137,9 +212,84 @@ List<Opt> buildOpts(StreamManifest m) {
   return out;
 }
 
-Future<void> runDownload(
-    Video v, Opt o, bool toApp, void Function(double) onP) async {
-  if (!toApp) {
+// ---------------------------------------------------------------- tasks
+
+class Task {
+  final String title, label;
+  final bool toApp;
+  final int total;
+  int got = 0;
+  bool cancelled = false;
+  bool finished = false;
+  String? error;
+  final progress = ValueNotifier<double>(0);
+  final status = ValueNotifier<String>('جارٍ التحميل');
+  Task({
+    required this.title,
+    required this.label,
+    required this.toApp,
+    required this.total,
+  });
+}
+
+bool _notifOn = false;
+
+Future<void> syncNotif() async {
+  try {
+    final act = tasks.value.where((t) => !t.finished).toList();
+    if (act.isEmpty) {
+      if (_notifOn) {
+        _notifOn = false;
+        await native.invokeMethod('notifStop');
+      }
+      return;
+    }
+    final sum = act.fold<double>(0, (a, t) => a + t.progress.value);
+    final pct = (sum / act.length * 100).round();
+    final title = act.length == 1 ? act.first.title : '${act.length} تحميلات';
+    _notifOn = true;
+    await native.invokeMethod('notifShow', {'title': title, 'percent': pct});
+  } catch (_) {}
+}
+
+void _removeTask(Task t) {
+  tasks.value = tasks.value.where((x) => x != t).toList();
+}
+
+Future<void> startTask(Video v, Opt o, bool toApp) async {
+  final t = Task(
+    title: v.title,
+    label: o.label,
+    toApp: toApp,
+    total: o.size > 0 ? o.size : 1,
+  );
+  tasks.value = [t, ...tasks.value];
+  try {
+    await native.invokeMethod('ensureNotif');
+  } catch (_) {}
+  syncNotif();
+  try {
+    final item = await runDownload(t, v, o);
+    history.value = [item, ...history.value];
+    await saveHistory();
+    _removeTask(t);
+    if (toApp) libraryTick.value++;
+  } catch (e) {
+    if (t.cancelled) {
+      _removeTask(t);
+    } else {
+      t.error = errText(e);
+      t.status.value = 'فشل';
+    }
+  } finally {
+    t.finished = true;
+    tasks.value = [...tasks.value];
+    syncNotif();
+  }
+}
+
+Future<Item> runDownload(Task t, Video v, Opt o) async {
+  if (!t.toApp) {
     final ok = await native.invokeMethod<bool>('ensureStorage') ?? false;
     if (!ok) throw AppErr('تم رفض صلاحية التخزين');
   }
@@ -148,27 +298,24 @@ Future<void> runDownload(
   final ext = o.audio ? 'm4a' : 'mp4';
   final base = safeName(v.title);
   final name = o.audio ? '$base.$ext' : '$base ${o.label}.$ext';
-  final File out;
-  if (toApp) {
-    out = File('${(await clipsDir()).path}/$name');
-  } else {
-    out = File('${tmp.path}/out_$stamp.$ext');
-  }
+  final File out = t.toApp
+      ? File('${(await clipsDir()).path}/$name')
+      : File('${tmp.path}/out_$stamp.$ext');
   final temps = <File>[];
-  var got = 0;
   var last = -1;
-  final total = o.size > 0 ? o.size : 1;
 
   Future<void> dl(StreamInfo s, File f) async {
     final sink = f.openWrite();
     try {
       await for (final c in yt.videos.streamsClient.get(s)) {
+        if (t.cancelled) throw AppErr('أُلغي التحميل');
         sink.add(c);
-        got += c.length;
-        final pc = (got * 100 ~/ total).clamp(0, 100).toInt();
+        t.got += c.length;
+        final pc = (t.got * 100 ~/ t.total).clamp(0, 100).toInt();
         if (pc != last) {
           last = pc;
-          onP(pc / 100 * 0.97);
+          t.progress.value = pc / 100 * 0.97;
+          syncNotif();
         }
       }
     } finally {
@@ -185,26 +332,39 @@ Future<void> runDownload(
       temps.addAll([vf, af]);
       await dl(o.main, vf);
       await dl(o.extra!, af);
+      t.status.value = 'جارٍ الدمج...';
       await native.invokeMethod(
           'mux', {'video': vf.path, 'audio': af.path, 'out': out.path});
     }
-    if (!toApp) {
-      await native.invokeMethod('save', {
-        'path': out.path,
-        'name': name,
-        'mime': o.audio ? 'audio/mp4' : 'video/mp4',
-      });
+    if (t.cancelled) throw AppErr('أُلغي التحميل');
+    var path = out.path;
+    if (!t.toApp) {
+      t.status.value = 'جارٍ الحفظ في المعرض...';
+      path = await native.invokeMethod<String>('save', {
+            'path': out.path,
+            'name': name,
+            'mime': o.audio ? 'audio/mp4' : 'video/mp4',
+          }) ??
+          '';
     }
-    onP(1);
-    if (toApp) libraryTick.value++;
+    t.progress.value = 1;
+    return Item(
+      title: v.title,
+      label: o.label,
+      path: path,
+      size: o.size,
+      ts: DateTime.now().millisecondsSinceEpoch,
+      app: t.toApp,
+      audio: o.audio,
+    );
   } catch (e) {
-    if (toApp && await out.exists()) await out.delete();
+    if (t.toApp && await out.exists()) await out.delete();
     rethrow;
   } finally {
     for (final f in temps) {
       if (await f.exists()) await f.delete();
     }
-    if (!toApp && await out.exists()) await out.delete();
+    if (!t.toApp && await out.exists()) await out.delete();
   }
 }
 
@@ -217,23 +377,41 @@ class Home extends StatefulWidget {
 }
 
 class _HomeState extends State<Home> {
-  int i = 0;
+  @override
+  void initState() {
+    super.initState();
+    tabIndex.addListener(_r);
+  }
+
+  void _r() => setState(() {});
+
+  @override
+  void dispose() {
+    tabIndex.removeListener(_r);
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('YT Saver'), centerTitle: true),
       body: IndexedStack(
-        index: i,
-        children: const [DownloadPage(), LibraryPage(), WatchPage()],
+        index: tabIndex.value,
+        children: const [
+          SearchPage(),
+          DownloadsPage(),
+          LibraryPage(),
+          WatchPage(),
+        ],
       ),
       bottomNavigationBar: NavigationBar(
-        selectedIndex: i,
-        onDestinationSelected: (v) => setState(() => i = v),
+        selectedIndex: tabIndex.value,
+        onDestinationSelected: (v) => tabIndex.value = v,
         destinations: const [
+          NavigationDestination(icon: Icon(Icons.search), label: 'بحث'),
           NavigationDestination(icon: Icon(Icons.download), label: 'تحميل'),
           NavigationDestination(
-              icon: Icon(Icons.cloud_download), label: 'مقاطع سحابية'),
+              icon: Icon(Icons.cloud_download), label: 'سحابية'),
           NavigationDestination(
               icon: Icon(Icons.play_circle), label: 'مشاهدة'),
         ],
@@ -321,21 +499,20 @@ class UrlBar extends StatelessWidget {
   }
 }
 
-// ---------------------------------------------------------------- download
+// ---------------------------------------------------------------- search
 
-class DownloadPage extends StatefulWidget {
-  const DownloadPage({super.key});
+class SearchPage extends StatefulWidget {
+  const SearchPage({super.key});
   @override
-  State<DownloadPage> createState() => _DownloadPageState();
+  State<SearchPage> createState() => _SearchPageState();
 }
 
-class _DownloadPageState extends State<DownloadPage> {
+class _SearchPageState extends State<SearchPage> {
   final ctrl = TextEditingController();
   Video? video;
   List<Opt> opts = [];
   bool loading = false;
   bool toApp = false;
-  double? progress;
   String? error;
 
   Future<void> _search() async {
@@ -362,25 +539,11 @@ class _DownloadPageState extends State<DownloadPage> {
     }
   }
 
-  Future<void> _download(Opt o) async {
-    setState(() {
-      progress = 0;
-      error = null;
-    });
-    try {
-      await runDownload(video!, o, toApp, (p) {
-        if (mounted) setState(() => progress = p);
-      });
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-            content: Text(
-                toApp ? 'تم الحفظ في مقاطع سحابية' : 'تم الحفظ في المعرض')));
-      }
-    } catch (e) {
-      if (mounted) setState(() => error = errText(e));
-    } finally {
-      if (mounted) setState(() => progress = null);
-    }
+  void _download(Opt o) {
+    startTask(video!, o, toApp);
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('بدأ التحميل')));
+    tabIndex.value = 1;
   }
 
   @override
@@ -391,9 +554,8 @@ class _DownloadPageState extends State<DownloadPage> {
 
   @override
   Widget build(BuildContext context) {
-    final busy = progress != null;
     return ListView(padding: const EdgeInsets.all(16), children: [
-      UrlBar(ctrl, loading || busy, _search),
+      UrlBar(ctrl, loading, _search),
       if (error != null)
         Padding(
           padding: const EdgeInsets.only(top: 12),
@@ -416,8 +578,7 @@ class _DownloadPageState extends State<DownloadPage> {
                   label: Text('مقاطع سحابية')),
             ],
             selected: {toApp},
-            onSelectionChanged:
-                busy ? null : (s) => setState(() => toApp = s.first),
+            onSelectionChanged: (s) => setState(() => toApp = s.first),
           ),
         ),
         Padding(
@@ -429,13 +590,6 @@ class _DownloadPageState extends State<DownloadPage> {
             style: const TextStyle(color: Colors.grey, fontSize: 12),
           ),
         ),
-        if (busy) ...[
-          LinearProgressIndicator(value: progress),
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
-            child: Text('${((progress ?? 0) * 100).toInt()}%'),
-          ),
-        ],
         for (final o in opts)
           Card(
             child: ListTile(
@@ -443,12 +597,159 @@ class _DownloadPageState extends State<DownloadPage> {
               title: Text(o.label),
               subtitle: Text(fmtSize(o.size)),
               trailing: const Icon(Icons.download),
-              enabled: !busy,
-              onTap: busy ? null : () => _download(o),
+              onTap: () => _download(o),
             ),
           ),
       ],
     ]);
+  }
+}
+
+// ---------------------------------------------------------------- downloads
+
+class DownloadsPage extends StatelessWidget {
+  const DownloadsPage({super.key});
+
+  Future<void> _delete(BuildContext context, Item i) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text(i.app ? 'حذف الملف؟' : 'إزالة من القائمة؟'),
+        content: Text(i.app
+            ? i.title
+            : 'سيبقى الملف في المعرض، وتُزال فقط من هذه القائمة.'),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('إلغاء')),
+          FilledButton(
+              onPressed: () => Navigator.pop(c, true),
+              child: Text(i.app ? 'حذف' : 'إزالة')),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    if (i.app) {
+      final f = File(i.path);
+      if (await f.exists()) await f.delete();
+      libraryTick.value++;
+    }
+    removeHistoryPath(i.path);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ValueListenableBuilder<List<Task>>(
+      valueListenable: tasks,
+      builder: (context, ts, _) => ValueListenableBuilder<List<Item>>(
+        valueListenable: history,
+        builder: (context, hs, _) {
+          if (ts.isEmpty && hs.isEmpty) {
+            return const Center(
+              child: Padding(
+                padding: EdgeInsets.all(24),
+                child: Text('لم تُحمّل أي فيديو بعد.',
+                    textAlign: TextAlign.center),
+              ),
+            );
+          }
+          return ListView(padding: const EdgeInsets.all(12), children: [
+            if (ts.isNotEmpty)
+              const Padding(
+                padding: EdgeInsets.all(8),
+                child: Text('جارٍ التحميل',
+                    style: TextStyle(fontWeight: FontWeight.bold)),
+              ),
+            for (final t in ts) TaskTile(t),
+            if (hs.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.all(8),
+                child: Text('تم تحميلها (${hs.length})',
+                    style: const TextStyle(fontWeight: FontWeight.bold)),
+              ),
+            for (final i in hs)
+              Card(
+                child: ListTile(
+                  leading: Icon(i.audio
+                      ? Icons.audiotrack
+                      : (i.app ? Icons.cloud_done : Icons.photo_library)),
+                  title:
+                      Text(i.title, maxLines: 2, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(
+                      '${i.label} • ${fmtSize(i.size)} • ${i.app ? 'سحابية' : 'المعرض'} • ${_date(i.ts)}'),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.delete_outline),
+                    onPressed: () => _delete(context, i),
+                  ),
+                  onTap: () => Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => i.app
+                          ? PlayerPage(title: i.title, file: File(i.path))
+                          : PlayerPage(title: i.title, uri: i.path),
+                    ),
+                  ),
+                ),
+              ),
+          ]);
+        },
+      ),
+    );
+  }
+
+  static String _date(int ts) {
+    final d = DateTime.fromMillisecondsSinceEpoch(ts);
+    return '${d.year}/${d.month}/${d.day}';
+  }
+}
+
+class TaskTile extends StatelessWidget {
+  final Task t;
+  const TaskTile(this.t, {super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: AnimatedBuilder(
+          animation: Listenable.merge([t.progress, t.status]),
+          builder: (context, _) {
+            final failed = t.error != null;
+            final pct = (t.progress.value * 100).toInt();
+            return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                Expanded(
+                  child: Text('${t.title} • ${t.label}',
+                      maxLines: 2, overflow: TextOverflow.ellipsis),
+                ),
+                IconButton(
+                  icon: Icon(failed ? Icons.close : Icons.cancel_outlined),
+                  onPressed: () {
+                    if (failed) {
+                      _removeTask(t);
+                    } else {
+                      t.cancelled = true;
+                      t.status.value = 'جارٍ الإلغاء...';
+                    }
+                  },
+                ),
+              ]),
+              if (failed)
+                Text(t.error!, style: const TextStyle(color: Colors.redAccent))
+              else ...[
+                LinearProgressIndicator(
+                    value: t.progress.value > 0 ? t.progress.value : null),
+                const SizedBox(height: 6),
+                Text(
+                    '${t.status.value} • $pct% • ${fmtSize(t.got)} / ${fmtSize(t.total)}',
+                    style: const TextStyle(color: Colors.grey, fontSize: 12)),
+              ],
+            ]);
+          },
+        ),
+      ),
+    );
   }
 }
 
@@ -520,6 +821,7 @@ class LibraryPage extends StatelessWidget {
                     );
                     if (ok == true) {
                       await f.delete();
+                      removeHistoryPath(f.path);
                       libraryTick.value++;
                     }
                   },
@@ -608,8 +910,8 @@ class _WatchPageState extends State<WatchPage> {
               onTap: () => Navigator.push(
                 context,
                 MaterialPageRoute(
-                  builder: (_) => PlayerPage(
-                      title: video!.title, url: s.url.toString()),
+                  builder: (_) =>
+                      PlayerPage(title: video!.title, url: s.url.toString()),
                 ),
               ),
             ),
@@ -625,7 +927,9 @@ class PlayerPage extends StatefulWidget {
   final String title;
   final File? file;
   final String? url;
-  const PlayerPage({super.key, required this.title, this.file, this.url});
+  final String? uri;
+  const PlayerPage(
+      {super.key, required this.title, this.file, this.url, this.uri});
   @override
   State<PlayerPage> createState() => _PlayerPageState();
 }
@@ -638,9 +942,15 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   void initState() {
     super.initState();
-    c = widget.file != null
-        ? VideoPlayerController.file(widget.file!)
-        : VideoPlayerController.networkUrl(Uri.parse(widget.url!));
+    if (widget.file != null) {
+      c = VideoPlayerController.file(widget.file!);
+    } else if (widget.uri != null) {
+      c = widget.uri!.startsWith('content://')
+          ? VideoPlayerController.contentUri(Uri.parse(widget.uri!))
+          : VideoPlayerController.file(File(widget.uri!));
+    } else {
+      c = VideoPlayerController.networkUrl(Uri.parse(widget.url!));
+    }
     _init();
   }
 
@@ -651,7 +961,7 @@ class _PlayerPageState extends State<PlayerPage> {
       setState(() => ready = true);
       await c.play();
     } catch (e) {
-      if (mounted) setState(() => err = 'تعذر تشغيل المقطع');
+      if (mounted) setState(() => err = 'تعذر تشغيل المقطع (ربما حُذف الملف)');
     }
   }
 
@@ -670,7 +980,8 @@ class _PlayerPageState extends State<PlayerPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-          title: Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
+          title:
+              Text(widget.title, maxLines: 1, overflow: TextOverflow.ellipsis)),
       body: SafeArea(
         child: err != null
             ? Center(child: Text(err!))

@@ -2,6 +2,7 @@ package com.ytsaver.yt_saver
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -20,7 +21,8 @@ import java.io.File
 import java.nio.ByteBuffer
 
 class MainActivity : FlutterActivity() {
-    private var pending: MethodChannel.Result? = null
+    private var pendingStorage: MethodChannel.Result? = null
+    private var pendingNotif: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -28,11 +30,25 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "ensureStorage" -> ensureStorage(result)
+                    "ensureNotif" -> ensureNotif(result)
+                    "notifShow" -> {
+                        val t = call.argument<String>("title") ?: "YT Saver"
+                        val p = call.argument<Int>("percent") ?: 0
+                        notifShow(t, p)
+                        result.success(true)
+                    }
+                    "notifStop" -> {
+                        try {
+                            stopService(Intent(this, DownloadService::class.java))
+                        } catch (_: Throwable) {
+                        }
+                        result.success(true)
+                    }
                     "mux" -> {
                         val v = call.argument<String>("video")!!
                         val a = call.argument<String>("audio")!!
                         val o = call.argument<String>("out")!!
-                        bg(result) { mux(v, a, o) }
+                        bg(result) { mux(v, a, o); true }
                     }
                     "save" -> {
                         val p = call.argument<String>("path")!!
@@ -45,15 +61,30 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun bg(result: MethodChannel.Result, f: () -> Unit) {
+    private fun bg(result: MethodChannel.Result, f: () -> Any?) {
         Thread {
             try {
-                f()
-                runOnUiThread { result.success(true) }
+                val r = f()
+                runOnUiThread { result.success(r) }
             } catch (e: Throwable) {
                 runOnUiThread { result.error("err", e.message, null) }
             }
         }.start()
+    }
+
+    private fun notifShow(title: String, pct: Int) {
+        try {
+            val s = DownloadService.inst
+            if (s != null) {
+                s.update(title, pct)
+            } else {
+                val i = Intent(this, DownloadService::class.java)
+                    .putExtra("title", title)
+                    .putExtra("percent", pct)
+                ContextCompat.startForegroundService(this, i)
+            }
+        } catch (_: Throwable) {
+        }
     }
 
     private fun ensureStorage(result: MethodChannel.Result) {
@@ -64,8 +95,20 @@ class MainActivity : FlutterActivity() {
             result.success(true)
             return
         }
-        pending = result
+        pendingStorage = result
         ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 77)
+    }
+
+    private fun ensureNotif(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < 33 ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success(true)
+            return
+        }
+        pendingNotif = result
+        ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 78)
     }
 
     override fun onRequestPermissionsResult(
@@ -74,9 +117,13 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         if (requestCode == 77) {
-            pending?.success(grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED)
-            pending = null
+            pendingStorage?.success(ok)
+            pendingStorage = null
+        } else if (requestCode == 78) {
+            pendingNotif?.success(ok)
+            pendingNotif = null
         }
     }
 
@@ -128,7 +175,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun saveToGallery(path: String, name: String, mime: String) {
+    private fun saveToGallery(path: String, name: String, mime: String): String {
         val isAudio = mime.startsWith("audio")
         if (Build.VERSION.SDK_INT >= 29) {
             val values = ContentValues().apply {
@@ -146,6 +193,7 @@ class MainActivity : FlutterActivity() {
             contentResolver.openOutputStream(uri)?.use { o ->
                 File(path).inputStream().use { it.copyTo(o) }
             } ?: throw IllegalStateException("stream failed")
+            return uri.toString()
         } else {
             val root = Environment.getExternalStoragePublicDirectory(
                 if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
@@ -155,6 +203,7 @@ class MainActivity : FlutterActivity() {
             val f = File(dir, name)
             File(path).copyTo(f, true)
             MediaScannerConnection.scanFile(this, arrayOf(f.absolutePath), arrayOf(mime), null)
+            return f.absolutePath
         }
     }
 }

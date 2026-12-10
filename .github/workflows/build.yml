@@ -32,10 +32,12 @@ jobs:
         run: |
           MANIFEST=android/app/src/main/AndroidManifest.xml
           sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>\n    <application#' $MANIFEST
+          sed -i 's#<uses-permission android:name="android.permission.INTERNET"/>#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>#' $MANIFEST
+          sed -i 's#</application>#<service android:name="com.ytsaver.yt_saver.DownloadService" android:exported="false" android:foregroundServiceType="dataSync"/>\n    </application>#' $MANIFEST
           sed -i 's#android:label="[^"]*"#android:label="YT Saver"#' $MANIFEST
           KDIR=android/app/src/main/kotlin/com/ytsaver/yt_saver
           mkdir -p $KDIR
-          cp android_src/MainActivity.kt $KDIR/MainActivity.kt
+          cp android_src/*.kt $KDIR/
 
       - run: flutter pub get
 

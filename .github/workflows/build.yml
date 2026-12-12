@@ -1,49 +1,64 @@
 name: Build APK
-
 on:
   push:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.24.5'
           channel: stable
+          flutter-version: '3.27.4'
           cache: true
-
-      - name: Generate Android platform files
+      - name: Generate Android platform
         run: |
-          cp lib/main.dart /tmp/main.dart.bak
-          flutter create --platforms=android --org com.ytsaver --project-name yt_saver .
-          cp /tmp/main.dart.bak lib/main.dart
+          mkdir -p /tmp/bk
+          cp -r pubspec.yaml lib /tmp/bk/
+          flutter create --platforms=android --project-name tasbih --org com.tasbih .
           rm -rf test
-
-      - name: Apply Android settings
-        run: |
-          MANIFEST=android/app/src/main/AndroidManifest.xml
-          sed -i 's#<application#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>\n    <application#' $MANIFEST
-          sed -i 's#<uses-permission android:name="android.permission.INTERNET"/>#<uses-permission android:name="android.permission.INTERNET"/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>#' $MANIFEST
-          sed -i 's#</application>#<service android:name="com.ytsaver.yt_saver.DownloadService" android:exported="false" android:foregroundServiceType="dataSync"/>\n    </application>#' $MANIFEST
-          sed -i 's#android:label="[^"]*"#android:label="YT Saver"#' $MANIFEST
-          KDIR=android/app/src/main/kotlin/com/ytsaver/yt_saver
-          mkdir -p $KDIR
-          cp android_src/*.kt $KDIR/
-
+          cp /tmp/bk/pubspec.yaml pubspec.yaml
+          rm -rf lib && cp -r /tmp/bk/lib lib
+      - name: Download Quran data and patch Android config
+        run: python3 tools/prepare_assets.py
       - run: flutter pub get
-
-      - run: flutter build apk --release
-
-      - uses: actions/upload-artifact@v4
+      - name: Build (one smaller APK per phone architecture)
+        run: flutter build apk --release --no-shrink --split-per-abi
+      - name: Verify signing key
+        run: |
+          OUT=$(keytool -printcert -jarfile build/app/outputs/flutter-apk/app-arm64-v8a-release.apk | grep "SHA1" || true)
+          echo "$OUT"
+          if echo "$OUT" | grep -q "71:15:FF:CE:72:91:AE:7B:46:1E:AE:31:48:8A:68:C8:5A:C4:B9:8C"; then
+            echo "Signing key OK"
+          else
+            echo "::warning::APK is not signed with the expected key, Google sign-in will fail"
+          fi
+          ls -lh build/app/outputs/flutter-apk/*.apk
+      - name: Upload APK (arm64, most phones)
+        uses: actions/upload-artifact@v4
         with:
-          name: yt-saver-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: tasbih-apk
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+      - name: Upload APK (armeabi-v7a, older 32-bit phones)
+        uses: actions/upload-artifact@v4
+        with:
+          name: tasbih-apk-v7a
+          path: build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
+      - name: Publish a Release (direct APK download, resumable)
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: المسبحة - بناء ${{ github.run_number }}
+          files: |
+            build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk
